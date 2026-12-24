@@ -334,7 +334,7 @@ def _subject_range_for_cohort(cohort: int, max_cohort: int = MAX_COHORT) -> tupl
     """Variable number of completed subjects depending on cohort age (K39 newest -> K35+ ~130 TC)."""
     years = max_cohort - cohort
     if years <= 0:
-        return (5, 11)   # K39: Năm 1 (mới học 1-2 kỳ)
+        return (9, 14)   # K39: Năm 1 (gồm GDĐC, Tiếng Anh và 1-2 môn cơ sở ngành)
     if years == 1:
         return (16, 24)  # K38: Năm 2
     if years == 2:
@@ -450,11 +450,49 @@ def init_sample_data(
             starts = np.repeat(cum - fac_counts, fac_counts)
             subj_idx = np.arange(total_fac_grades) - starts
 
-            student_ability = rng.normal(loc=0.0, scale=1.1, size=n_fac)
+            # 4 nhóm hồ sơ học tập thực tế để phục vụ cả Analytics và Spark MLlib (Early Warning + K-Means):
+            # 0: Ổn định / Học tốt (32%), 1: Giỏi chuyên ngành - Yếu ngoại ngữ (24%),
+            # 2: Trung bình / Thất thường (29%), 3: Nguy cơ rớt học lực (15%)
+            archetypes = rng.choice([0, 1, 2, 3], size=n_fac, p=[0.32, 0.24, 0.29, 0.15])
+            student_ability = np.where(
+                archetypes == 0,
+                rng.normal(1.25, 0.45, size=n_fac),
+                np.where(
+                    archetypes == 1,
+                    rng.normal(0.85, 0.45, size=n_fac),
+                    np.where(
+                        archetypes == 2,
+                        rng.normal(-0.25, 0.55, size=n_fac),
+                        rng.normal(-2.15, 0.55, size=n_fac),
+                    ),
+                ),
+            )
+            english_shift = np.where(
+                archetypes == 1,
+                rng.normal(-2.7, 0.45, size=n_fac),
+                np.where(
+                    archetypes == 0,
+                    rng.normal(0.4, 0.35, size=n_fac),
+                    rng.normal(0.0, 0.45, size=n_fac),
+                ),
+            )
+            student_noise_scale = np.where(
+                archetypes == 2,
+                cfg["score_std"] * 0.95,
+                np.where(archetypes == 0, cfg["score_std"] * 0.42, cfg["score_std"] * 0.62),
+            )
+
             repeated_ability = np.repeat(student_ability, fac_counts)
+            repeated_eng_shift = np.repeat(english_shift, fac_counts)
+            repeated_noise = np.repeat(student_noise_scale, fac_counts)
+
+            # Học phần Tiếng Anh nằm ở chỉ số 6, 7, 8 trong khối GDĐC
+            is_english_grade = (subj_idx >= 6) & (subj_idx <= 8)
             raw_scores = (
-                rng.normal(loc=cfg["score_mean"], scale=cfg["score_std"] * 0.65, size=total_fac_grades)
+                cfg["score_mean"]
                 + repeated_ability
+                + np.where(is_english_grade, repeated_eng_shift, 0.0)
+                + rng.normal(0.0, 1.0, size=total_fac_grades) * repeated_noise
             )
             scores = np.round(np.clip(raw_scores, 0.0, 10.0), 1).astype(np.float64)
 

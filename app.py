@@ -31,6 +31,7 @@ from src.crud_service import (
     update_grade,
     update_student,
 )
+from src.ml_service import run_student_clustering, train_early_warning_model
 from src.spark_session import GRADES_PARQUET, STUDENTS_PARQUET, get_spark_session
 
 st.set_page_config(
@@ -1100,6 +1101,195 @@ def render_analytics_tab(spark) -> None:
         st.dataframe(display_gpa, use_container_width=True, hide_index=True)
 
 
+def render_ml_tab(spark) -> None:
+    """Tab 4: Spark MLlib — Early Warning (RandomForest / LogisticRegression) & K-Means Clustering."""
+    st.markdown('<div class="propr-kicker">SPARK MLLIB · PREDICTIVE ANALYTICS</div>', unsafe_allow_html=True)
+    st.markdown('<div class="propr-section-title">Dự đoán Sớm Nguy cơ & Phân cụm Hồ sơ Sinh viên</div>', unsafe_allow_html=True)
+    st.caption(
+        "Huấn luyện trực tiếp trên Apache Spark MLlib (Pipeline: VectorAssembler -> StandardScaler -> Model) "
+        "từ 5 đặc trưng học tập năm 1–2."
+    )
+
+    # =========================================================================
+    # SECTION A: EARLY WARNING (SUPERVISED LEARNING)
+    # =========================================================================
+    st.markdown('<div class="propr-kicker">01 · SUPERVISED LEARNING</div>', unsafe_allow_html=True)
+    st.markdown('<div class="propr-card-title">Dự đoán sớm nguy cơ rớt học lực (Early Warning cho K38–K39)</div>', unsafe_allow_html=True)
+
+    c_mod, c_btn = st.columns([2, 1])
+    with c_mod:
+        model_choice = st.selectbox(
+            "Thuật toán phân loại (Spark MLlib)",
+            options=["RandomForest", "LogisticRegression"],
+            format_func=lambda m: (
+                "RandomForestClassifier (40 cây quyết định, phi tuyến)"
+                if m == "RandomForest"
+                else "LogisticRegression (Hồi quy logistic tuyến tính)"
+            ),
+            key="ml_ew_model_choice",
+        )
+    with c_btn:
+        st.markdown("<div style='height: 26px'></div>", unsafe_allow_html=True)
+        run_ew = st.button("Huấn luyện & Dự đoán Early Warning", type="primary", use_container_width=True)
+
+    if run_ew:
+        with st.spinner(f"Đang huấn luyện {model_choice} trên K31–K36 và dự đoán cho K38–K39..."):
+            st.session_state["ml_ew_result"] = train_early_warning_model(
+                spark, model_type=model_choice, top_k_predictions=300
+            )
+
+    ew_res = st.session_state.get("ml_ew_result")
+    if ew_res is None:
+        st.info(
+            "Nhấn 'Huấn luyện & Dự đoán Early Warning' để Spark MLlib học từ dữ liệu khóa K31–K36 "
+            "và chấm xác suất rủi ro cho sinh viên năm 1–2 (K38–K39)."
+        )
+    else:
+        st.markdown(
+            f'<div class="propr-telemetry">Mô hình <strong>{html.escape(ew_res["model_type"])}</strong> '
+            f'huấn luyện trên <strong>{ew_res["train_count"]:,}</strong> SV, kiểm thử trên '
+            f'<strong>{ew_res["test_count"]:,}</strong> SV trong <strong>{ew_res["elapsed"]:.2f}s</strong></div>',
+            unsafe_allow_html=True,
+        )
+        _render_kpi_grid(
+            [
+                ("AUC-ROC (Test)", f"{ew_res['auc_roc']:.4f}", "Khả năng phân tách", True),
+                ("Độ chính xác", f"{ew_res['accuracy']:.2f}%", "Tập kiểm thử 20%", False),
+                ("F1-Score", f"{ew_res['f1_score']:.4f}", "Cân bằng Precision/Recall", False),
+                ("SV K38–K39 đã soi", f"{ew_res['total_scored']:,}", "Năm 1–2 đang học", False),
+                ("Nguy cơ cao (>=50%)", f"{ew_res['high_risk_count']:,}", "Cần cố vấn hỗ trợ", True),
+            ]
+        )
+
+        col_imp, col_risk = st.columns([1, 1.5])
+        with col_imp:
+            st.markdown('<div class="propr-card-title">Mức độ ảnh hưởng của từng đặc trưng (%)</div>', unsafe_allow_html=True)
+            imp_pdf = ew_res["importance_pdf"]
+            fig_imp = px.bar(
+                imp_pdf.sort_values("importance", ascending=True),
+                x="importance",
+                y="feature",
+                orientation="h",
+                text="importance",
+                color_discrete_sequence=["#34d399"],
+                labels={"importance": "Trọng số (%)", "feature": ""},
+            )
+            fig_imp.update_traces(
+                texttemplate="%{text:.1f}%",
+                textposition="outside",
+                textfont=dict(family="JetBrains Mono, monospace", size=11, color="#fafafa"),
+                marker_line_width=0,
+            )
+            _apply_propr_plotly_layout(fig_imp)
+            fig_imp.update_layout(showlegend=False, xaxis=dict(range=[0, max(100, float(imp_pdf["importance"].max()) * 1.2)]))
+            st.plotly_chart(fig_imp, use_container_width=True)
+
+        with col_risk:
+            st.markdown('<div class="propr-card-title">Danh sách Cảnh báo sớm Sinh viên K38–K39</div>', unsafe_allow_html=True)
+            preds_pdf = ew_res["predictions_pdf"].copy()
+            fac_list = ["Tất cả"] + sorted(preds_pdf["faculty"].dropna().unique().tolist())
+            sel_ew_fac = st.selectbox("Lọc danh sách cảnh báo theo Khoa", options=fac_list, key="ml_ew_fac_filter")
+            if sel_ew_fac != "Tất cả":
+                preds_pdf = preds_pdf[preds_pdf["faculty"] == sel_ew_fac]
+
+            display_preds = preds_pdf.rename(
+                columns={
+                    "student_id": "Mã SV",
+                    "full_name": "Họ và tên",
+                    "class_name": "Lớp",
+                    "faculty": "Khoa",
+                    "cohort": "Khóa",
+                    "total_credits": "TC hiện tại",
+                    "gpa_4": "GPA4 hiện tại",
+                    "avg_early_core": "TB Cơ sở",
+                    "avg_english": "TB Ngoại ngữ",
+                    "fail_rate_early": "Tỷ lệ trượt (%)",
+                    "risk_prob": "Xác suất rủi ro (%)",
+                    "risk_level": "Mức cảnh báo",
+                }
+            )
+            st.dataframe(display_preds, use_container_width=True, hide_index=True)
+
+    st.divider()
+
+    # =========================================================================
+    # SECTION B: STUDENT CLUSTERING (UNSUPERVISED LEARNING - K-MEANS)
+    # =========================================================================
+    st.markdown('<div class="propr-kicker">02 · UNSUPERVISED LEARNING</div>', unsafe_allow_html=True)
+    st.markdown('<div class="propr-card-title">Phân cụm hồ sơ học tập toàn trường (Spark MLlib K-Means)</div>', unsafe_allow_html=True)
+
+    c_k, c_kbtn = st.columns([2, 1])
+    with c_k:
+        k_clusters = st.slider("Số cụm hồ sơ sinh viên (k)", min_value=3, max_value=6, value=4, step=1, key="ml_km_k")
+    with c_kbtn:
+        st.markdown("<div style='height: 22px'></div>", unsafe_allow_html=True)
+        run_km = st.button("Chạy phân cụm K-Means", type="primary", use_container_width=True)
+
+    if run_km:
+        with st.spinner(f"Đang chạy K-Means (k={k_clusters}) trên toàn bộ sinh viên..."):
+            st.session_state["ml_km_result"] = run_student_clustering(spark, k=k_clusters)
+
+    km_res = st.session_state.get("ml_km_result")
+    if km_res is None:
+        st.info("Nhấn 'Chạy phân cụm K-Means' để Spark MLlib tự động phân nhóm toàn bộ sinh viên theo đặc trưng học tập.")
+    else:
+        st.markdown(
+            f'<div class="propr-telemetry">K-Means (<strong>k = {km_res["k"]}</strong>) phân cụm '
+            f'<strong>{km_res["total_students"]:,}</strong> sinh viên trong <strong>{km_res["elapsed"]:.2f}s</strong> '
+            f'— Silhouette Score: <strong>{km_res["silhouette"]:.4f}</strong></div>',
+            unsafe_allow_html=True,
+        )
+
+        col_sc, col_prof = st.columns([1.25, 1])
+        with col_sc:
+            st.markdown('<div class="propr-card-title">Bản đồ phân cụm: Chuyên ngành vs Ngoại ngữ (mẫu 2,000 SV)</div>', unsafe_allow_html=True)
+            scatter_pdf = km_res["scatter_pdf"]
+            fig_sc = px.scatter(
+                scatter_pdf,
+                x="avg_early_core",
+                y="avg_english",
+                color="cluster_name",
+                hover_data=["student_id", "full_name", "class_name", "faculty", "gpa_4"],
+                opacity=0.72,
+                color_discrete_sequence=["#34d399", "#60a5fa", "#fbbf24", "#f43f5e", "#a78bfa", "#71717a"],
+                labels={
+                    "avg_early_core": "Điểm TB Cơ sở ngành (hệ 10)",
+                    "avg_english": "Điểm TB Ngoại ngữ (hệ 10)",
+                    "cluster_name": "Nhóm hồ sơ",
+                },
+            )
+            fig_sc.update_traces(marker=dict(size=6, line=dict(width=0)))
+            _apply_propr_plotly_layout(fig_sc)
+            st.plotly_chart(fig_sc, use_container_width=True)
+
+        with col_prof:
+            st.markdown('<div class="propr-card-title">Đặc trưng trung bình của từng cụm</div>', unsafe_allow_html=True)
+            prof_pdf = km_res["profile_pdf"][
+                [
+                    "cluster_name",
+                    "student_count",
+                    "share_pct",
+                    "mean_gpa_4",
+                    "mean_core",
+                    "mean_english",
+                    "mean_std",
+                    "mean_fail_pct",
+                ]
+            ].rename(
+                columns={
+                    "cluster_name": "Tên cụm hồ sơ",
+                    "student_count": "Số SV",
+                    "share_pct": "Tỷ trọng (%)",
+                    "mean_gpa_4": "GPA4 TB",
+                    "mean_core": "TB Cơ sở",
+                    "mean_english": "TB Ngoại ngữ",
+                    "mean_std": "Độ lệch chuẩn",
+                    "mean_fail_pct": "Tỷ lệ trượt (%)",
+                }
+            )
+            st.dataframe(prof_pdf, use_container_width=True, hide_index=True)
+
+
 def main() -> None:
     """Main Streamlit entry point."""
     inject_darkveil_background()
@@ -1129,11 +1319,12 @@ def main() -> None:
 
     render_sidebar(spark)
 
-    tab1, tab2, tab3 = st.tabs(
+    tab1, tab2, tab3, tab4 = st.tabs(
         [
             "Quản lý Sinh viên",
             "Quản lý Điểm học phần",
             "Phân tích kết quả (Spark Analytics)",
+            "Dự đoán & Phân cụm (Spark MLlib)",
         ]
     )
 
@@ -1143,6 +1334,8 @@ def main() -> None:
         render_grades_tab(spark)
     with tab3:
         render_analytics_tab(spark)
+    with tab4:
+        render_ml_tab(spark)
 
 
 if __name__ == "__main__":
